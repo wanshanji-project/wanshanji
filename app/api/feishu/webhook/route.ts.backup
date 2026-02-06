@@ -1,0 +1,396 @@
+﻿// E:\万山纪项目\03-代码\app\api\feishu\webhook\route.ts
+import { NextRequest, NextResponse } from 'next/server';
+import crypto from 'crypto';
+
+// 使用正确的相对路径导入
+import { analyzeTextWithDeepSeek } from '../../../../lib/deepseek-service';
+import { addPolicyRecord } from '../../../../lib/feishu-service';
+
+// 飞书机器人配置
+const FEISHU_BOT_VERIFICATION_TOKEN = process.env.FEISHU_BOT_VERIFICATION_TOKEN || 'wanshanji_test_token_20240205';
+
+// 成本监控
+let monthlyAiCost = 0;
+let monthlyRequestCount = 0;
+const AI_COST_PER_1K_TOKENS = 0.01;
+
+export async function POST(request: NextRequest) {
+  try {
+    console.log('🟢 收到飞书Webhook请求');
+
+    const timestamp = request.headers.get('X-Lark-Request-Timestamp') || '';
+    const nonce = request.headers.get('X-Lark-Request-Nonce') || '';
+    const signature = request.headers.get('X-Lark-Signature') || '';
+    
+    const bodyText = await request.text();
+    console.log('📨 原始请求体长度:', bodyText.length);
+    
+    // 验证签名
+    if (timestamp && nonce && signature) {
+      const token = FEISHU_BOT_VERIFICATION_TOKEN;
+      const str = timestamp + nonce + token + bodyText;
+      const sha1 = crypto.createHash('sha1');
+      sha1.update(str);
+      const calculatedSignature = sha1.digest('hex');
+      
+      if (calculatedSignature !== signature) {
+        console.error('❌ 签名验证失败');
+        return NextResponse.json({ error: 'Invalid signature' }, { status: 403 });
+      }
+      console.log('✅ 签名验证通过');
+    }
+    
+    // 解析请求体
+    let parsedBody;
+    try {
+      parsedBody = JSON.parse(bodyText);
+    } catch (error) {
+      console.error('❌ JSON解析失败:', error);
+      return NextResponse.json({ error: 'Invalid JSON' }, { status: 400 });
+    }
+    
+    console.log('📋 请求类型:', parsedBody.type || 'event_callback');
+    
+    // 1. URL验证
+    if (parsedBody.type === 'url_verification') {
+      console.log('🔗 处理URL验证请求');
+      const { challenge, token } = parsedBody;
+      
+      if (token && token !== FEISHU_BOT_VERIFICATION_TOKEN) {
+        console.warn('⚠️ URL验证token不匹配');
+      }
+      
+      console.log('✅ URL验证成功');
+      return NextResponse.json({ challenge });
+    }
+    
+    // 2. 事件回调
+    if (parsedBody.type === 'event_callback') {
+      console.log('📩 处理事件回调');
+      const event = parsedBody.event;
+      
+      if (event.type === 'im.message.receive_v1') {
+        const message = event.message;
+        const sender = event.sender;
+        
+        console.log('👤 发送者:', sender.sender_id?.user_id);
+        
+        // 异步处理
+        processMessageAsync(message, sender).catch(error => {
+          console.error('❌ 异步处理消息失败:', error);
+        });
+        
+        return NextResponse.json({
+          code: 0,
+          msg: 'success',
+          data: { received: true }
+        });
+      }
+    }
+    
+    // 3. 旧版事件结构
+    if (parsedBody.schema && parsedBody.header && parsedBody.header.event_type === 'im.message.receive_v1') {
+      console.log('📩 处理旧版事件结构');
+      const eventData = parsedBody.event;
+      const message = eventData.message;
+      const sender = eventData.sender;
+      
+      processMessageAsync(message, sender).catch(error => {
+        console.error('❌ 异步处理消息失败:', error);
+      });
+      
+      return NextResponse.json({
+        code: 0,
+        msg: 'success',
+        data: { received: true }
+      });
+    }
+    
+    // 4. 未知请求
+    console.log('⚠️ 未知请求类型');
+    return NextResponse.json({
+      code: 1,
+      msg: 'unknown_request_type',
+      data: null
+    }, { status: 400 });
+
+  } catch (error) {
+    console.error('❌ 处理Webhook时出错:', error);
+    return NextResponse.json({
+      code: 2,
+      msg: 'internal_error',
+      error: error instanceof Error ? error.message : '未知错误'
+    }, { status: 500 });
+  }
+}
+
+// 智能路由：判断内容是否重要
+function isImportantContent(content: string): boolean {
+  // 策略1：长度判断
+  if (content.length > 200) {
+    return true;
+  }
+
+  // 策略2：关键词判断
+  const importantKeywords = [
+    '风险', '税务', '合规', '法律', '政策', '法规',
+    '股权', '架构', '信托', '财富', '传承',
+    '紧急', '重要', '关键', '必须', '立即'
+  ];
+
+  const found = importantKeywords.some(keyword => 
+    content.toLowerCase().includes(keyword.toLowerCase())
+  );
+
+  // 策略3：问句判断
+  const isQuestion = /[？?]/.test(content);
+
+  return found || isQuestion;
+}
+
+// 简单处理普通内容
+function simpleProcess(content: string): {
+  summary: string;
+  tags: string[];
+  type: string;
+  processedAt: string;
+} {
+  // 基础关键词提取
+  const baseTags = ['财税', '合规', '笔记'];
+  
+  // 简单摘要
+  const summary = content.length > 100 
+    ? content.substring(0, 100) + '...' 
+    : content;
+
+  // 检测特定关键词，添加标签
+  const detectedTags: string[] = [];
+  const keywordMap: Record<string, string> = {
+    '税务': '税务',
+    '发票': '税务',
+    '增值税': '税务',
+    '所得税': '税务',
+    '股权': '股权',
+    '架构': '股权',
+    '信托': '信托',
+    '财富': '信托',
+    '法律': '法律',
+    '法规': '法律',
+    '政策': '政策',
+    '通知': '政策'
+  };
+
+  Object.entries(keywordMap).forEach(([keyword, tag]) => {
+    if (content.includes(keyword)) {
+      detectedTags.push(tag);
+    }
+  });
+
+  // 去重
+  const uniqueTags = Array.from(new Set([...baseTags, ...detectedTags]));
+
+  return {
+    summary,
+    tags: uniqueTags.slice(0, 5),
+    type: '普通内容',
+    processedAt: new Date().toISOString()
+  };
+}
+
+// 异步处理消息
+async function processMessageAsync(message: any, sender: any) {
+  try {
+    console.log('🔄 开始异步处理消息');
+    
+    const messageType = message.message_type;
+    const userId = sender.sender_id?.user_id || sender.sender_id?.open_id;
+    
+    console.log('👤 用户ID:', userId);
+    console.log('📄 消息类型:', messageType);
+    
+    // 解析消息内容
+    let rawContent = '';
+    if (messageType === 'text') {
+      try {
+        const content = JSON.parse(message.content);
+        rawContent = content.text || '';
+      } catch {
+        rawContent = message.content || '';
+      }
+    } else {
+      rawContent = `[${messageType}类型消息]`;
+    }
+    
+    if (!rawContent || rawContent.trim() === '') {
+      console.log('⚠️ 消息内容为空');
+      return;
+    }
+    
+    console.log('✨ 消息内容:', rawContent.substring(0, 100) + (rawContent.length > 100 ? '...' : ''));
+    
+    // 判断重要性
+    let isImportant = isImportantContent(rawContent);
+    console.log(`🎯 重要性: ${isImportant ? '重要' : '普通'}`);
+    
+    let aiResult = null;
+    let simpleResult = null;
+    
+    if (isImportant) {
+      // 重要内容
+      console.log('🤖 调用DeepSeek分析');
+      
+      const maxMonthlyCost = Number(process.env.MAX_AI_COST_MONTHLY) || 30;
+      if (monthlyAiCost >= maxMonthlyCost) {
+        console.log(`💰 成本已达上限，降级为简单处理`);
+        isImportant = false;
+      } else {
+        try {
+          aiResult = await analyzeTextWithDeepSeek(rawContent);
+          console.log('✅ DeepSeek分析完成');
+          
+          // 估算成本
+          const estimatedTokens = (rawContent.length / 3) + ((aiResult.summary?.length || 0) / 3) + 500;
+          const estimatedCost = (estimatedTokens / 1000) * AI_COST_PER_1K_TOKENS;
+          monthlyAiCost += estimatedCost;
+          monthlyRequestCount++;
+          
+          console.log(`💰 成本估算: ${estimatedCost.toFixed(4)}元，本月累计: ${monthlyAiCost.toFixed(2)}元`);
+          console.log(`📊 本月请求次数: ${monthlyRequestCount}`);
+          
+        } catch (aiError) {
+          console.error('❌ DeepSeek分析失败:', aiError);
+          // 降级为简单处理
+          console.log('🔄 降级为简单处理');
+          isImportant = false;
+        }
+      }
+    }
+    
+    if (!isImportant) {
+      // 普通内容：简单处理
+      console.log('📝 进行简单处理');
+      simpleResult = simpleProcess(rawContent);
+      console.log('✅ 简单处理完成');
+    }
+    
+    // 存储到飞书
+    const storeResult = await storeToFeishu(
+      rawContent, 
+      isImportant && aiResult ? aiResult : simpleResult, 
+      isImportant && !!aiResult, 
+      userId
+    );
+    
+    console.log('💾 存储结果:', storeResult.success ? '成功' : '失败');
+    
+  } catch (error) {
+    console.error('❌ 处理消息失败:', error);
+  }
+}
+
+// 存储到飞书
+async function storeToFeishu(content: string, result: any, isImportant: boolean, userId: string) {
+  try {
+    console.log(`💾 开始存储到飞书（${isImportant ? '重要' : '普通'}内容）`);
+    
+    // 构建记录对象
+    const record = {
+      policy_id: `BOT_${Date.now()}_${Math.random().toString(36).substr(2, 6)}`,
+      title: result?.summary || content.substring(0, 50),
+      issuing_body: '用户输入',
+      issue_date: new Date().toISOString().split('T')[0],
+      effective_date: new Date().toISOString().split('T')[0],
+      expiry_date: '',
+      full_text: content,
+      plain_language_summary: result?.summary || content.substring(0, 200),
+      tags: JSON.stringify(result?.tags || []),
+      status: '草稿' as const, // 明确指定类型为字面量
+      category: isImportant ? '重要内容' : '普通内容',
+      source: '飞书机器人',
+      sender_id: userId,
+      created_at: new Date().toISOString(),
+      updated_at: new Date().toISOString()
+    };
+    
+    console.log('📄 记录标题:', record.title);
+    
+    // 使用模拟模式或真实模式存储
+    const useSimulate = process.env.FEISHU_SIMULATE_MODE === 'true';
+    
+    if (useSimulate) {
+      console.log('🔄 模拟模式：记录日志不实际写入');
+      console.log('📊 记录详情（前3个字段）:', {
+        policy_id: record.policy_id,
+        title: record.title,
+        category: record.category
+      });
+      return { 
+        success: true, 
+        simulated: true, 
+        message: '模拟存储成功'
+      };
+    } else {
+      console.log('🚀 真实模式：写入飞书表格');
+      const writeResult = await addPolicyRecord(record);
+      console.log('✅ 写入结果:', writeResult.success ? '成功' : '失败');
+      return { 
+        success: writeResult.success || false,
+        simulated: false,
+        message: writeResult.success ? '实际存储成功' : '存储失败'
+      };
+    }
+    
+  } catch (error) {
+    console.error('❌ 存储到飞书失败:', error);
+    return { 
+      success: false, 
+      error: error instanceof Error ? error.message : '未知错误',
+      message: '存储失败'
+    };
+  }
+}
+
+// GET方法用于健康检查
+export async function GET(request: NextRequest) {
+  const url = new URL(request.url);
+  
+  // 健康检查端点
+  if (url.searchParams.get('health') === 'check') {
+    return NextResponse.json({
+      status: 'healthy',
+      service: 'feishu-webhook',
+      timestamp: new Date().toISOString(),
+      environment: process.env.NODE_ENV,
+      cost_monitoring: {
+        monthly_ai_cost: monthlyAiCost.toFixed(4),
+        monthly_request_count: monthlyRequestCount,
+        cost_limit: process.env.MAX_AI_COST_MONTHLY || '30'
+      },
+      configuration: {
+        simulate_mode: process.env.FEISHU_SIMULATE_MODE === 'true',
+        smart_routing: process.env.ENABLE_SMART_ROUTING === 'true',
+        bot_token_configured: !!process.env.FEISHU_BOT_VERIFICATION_TOKEN,
+        bot_name: '万山纪合规助手'
+      }
+    });
+  }
+  
+  // 默认返回API信息
+  return NextResponse.json({
+    status: 'ok',
+    service: '万山纪飞书机器人Webhook',
+    version: '1.0.0',
+    timestamp: new Date().toISOString(),
+    endpoints: {
+      webhook: 'POST /api/feishu/webhook',
+      health_check: 'GET /api/feishu/webhook?health=check'
+    },
+    features: [
+      '支持URL验证',
+      '支持文本消息处理',
+      '智能路由（混合模式）',
+      '成本监控与控制',
+      '模拟/真实双模式存储'
+    ]
+  });
+}
